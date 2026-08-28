@@ -62,6 +62,24 @@ services:
     volumes:
       - violation_images:/app/violations
 
+  # 관제 웹 대시보드 (nginx + 정적 파일, 빌드 단계 없음)
+  #   - 위반 갤러리는 Supabase Realtime 으로 직접 구독한다
+  #   - 현장 영상은 /api/stream -> webserver:3000/stream 으로 프록시한다
+  web:
+    build: ./web
+    container_name: safety-web
+    restart: unless-stopped
+    ports:
+      - "8080:80"
+    depends_on:
+      - webserver
+    environment:
+      - SUPABASE_URL=${SUPABASE_URL}
+      # 브라우저에 노출되는 publishable(anon) 키. RLS 가 적용되므로 공개돼도 안전하다.
+      - SUPABASE_ANON_KEY=${SUPABASE_ANON_KEY}
+      - STREAM_URL=/api/stream
+      - WEBSERVER_UPSTREAM=http://webserver:3000
+
 volumes:
   redis_data:
   violation_images:

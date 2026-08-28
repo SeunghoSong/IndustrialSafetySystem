@@ -1,0 +1,10 @@
+.env
+web/html/config.js
+*.log
+.DS_Store
+Thumbs.db
+
+# 모델 파일 (용량이 커서 깃에 넣지 않음)
+*.onnx
+*.pt
+__pycache__/
