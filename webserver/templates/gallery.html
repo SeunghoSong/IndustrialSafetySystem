@@ -1,0 +1,18 @@
+<!doctype html>
+<html>
+<head><title>위반 갤러리</title></head>
+<body>
+  <h1>위반 갤러리</h1>
+  <p><a href="/">스트리밍으로 돌아가기</a></p>
+  <div style="display:flex; flex-wrap:wrap; gap:12px;">
+    {% for v in violations %}
+    <div style="width:220px;">
+      <img src="{{ v.image_url }}" width="220" />
+      <div>{{ v.device }} - {{ v.detections }}</div>
+    </div>
+    {% else %}
+    <p>위반 기록이 없습니다.</p>
+    {% endfor %}
+  </div>
+</body>
+</html>

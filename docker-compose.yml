@@ -1,0 +1,67 @@
+version: "3.8"
+
+services:
+  redis:
+    image: redis:7-alpine
+    container_name: infer-queue
+    restart: unless-stopped
+    volumes:
+      - redis_data:/data
+
+  receiver:
+    build: ./receiver
+    container_name: receiver
+    restart: unless-stopped
+    ports:
+      - "8000:8000"
+    depends_on:
+      - redis
+    environment:
+      - REDIS_HOST=redis
+      - QUEUE_KEY=image_queue
+      - QUEUE_MAXLEN=100
+
+  inference:
+    build: ./inference
+    container_name: inference
+    restart: unless-stopped
+    depends_on:
+      - redis
+    environment:
+      - REDIS_HOST=redis
+      - QUEUE_KEY=image_queue
+      - VIOLATION_CHANNEL=violations
+      - MODEL_PATH=/app/best.onnx
+      - CONF_THRESHOLD=0.5
+      - IOU_THRESHOLD=0.45
+      - INPUT_SIZE=640
+      # 콤마로 구분된 전체 클래스 이름 (학습 시 data.yaml의 names 순서와 동일해야 함)
+      - CLASS_NAMES=helmet,no_helmet,vest,no_vest
+      # 위 CLASS_NAMES 중 "위반"으로 취급할 이름들
+      - VIOLATION_CLASSES=no_helmet,no_vest
+    volumes:
+      - ./inference/best.onnx:/app/best.onnx:ro
+      - violation_images:/app/violations
+
+  webserver:
+    build: ./webserver
+    container_name: webserver
+    restart: unless-stopped
+    ports:
+      - "3000:3000"
+    depends_on:
+      - redis
+      - inference
+    environment:
+      - REDIS_HOST=redis
+      - VIOLATION_CHANNEL=violations
+      - SUPABASE_URL=${SUPABASE_URL}
+      - SUPABASE_KEY=${SUPABASE_KEY}
+      - SUPABASE_BUCKET=${SUPABASE_BUCKET:-violations}
+      - SUPABASE_TABLE=${SUPABASE_TABLE:-violations}
+    volumes:
+      - violation_images:/app/violations
+
+volumes:
+  redis_data:
+  violation_images:
