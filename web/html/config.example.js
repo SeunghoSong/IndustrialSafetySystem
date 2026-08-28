@@ -15,9 +15,10 @@ window.APP_CONFIG = {
   SUPABASE_URL:      'https://여기에-프로젝트-ID.supabase.co',
   SUPABASE_ANON_KEY: '여기에-anon-public-키',
 
-  // 라즈베리파이 receiver-api 의 최신 프레임 엔드포인트.
-  //   Docker/compose 로 띄울 때 : '/api/latest.jpg'   (nginx 가 프록시 → CORS 없음)
-  //   로컬에서 파이를 직접 볼 때 : 'http://192.168.0.50:8000/latest.jpg'
-  //                               (이 경우 파이 쪽에 CORS 허용 헤더가 필요)
-  LIVE_IMAGE_URL: 'http://192.168.0.50:8000/latest.jpg',
+  // webserver 의 MJPEG 스트림 (multipart/x-mixed-replace).
+  //   Docker/compose 로 띄울 때 : '/api/stream'   (nginx 가 프록시 → CORS 없음)
+  //   로컬에서 파이를 직접 볼 때 : 'http://192.168.0.50:3000/stream'
+  //                               (이 경우 파이 쪽에 CORS 허용 헤더가 필요하며,
+  //                                없으면 자동으로 <img> 직결 모드로 강등된다)
+  STREAM_URL: 'http://192.168.0.50:3000/stream',
 };

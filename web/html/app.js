@@ -3,7 +3,7 @@
    ---------------------------------------------------------------------
    데이터 경로 2개
      1) 위반 기록 : Supabase (초기 select 1회 + 이후 Realtime INSERT 푸시)
-     2) 현장 프레임 : 라즈베리파이 receiver-api 의 /latest.jpg 폴링
+     2) 현장 영상 : webserver 의 /stream (MJPEG, multipart/x-mixed-replace)
    설정값은 config.js 의 window.APP_CONFIG 에서 읽는다.
    ===================================================================== */
 
@@ -23,7 +23,6 @@ const TYPE_META = {
 };
 
 const PAGE_SIZE   = 200;   // 초기에 불러올 최근 기록 수
-const LIVE_PERIOD = 1000;  // 현장 프레임 폴링 주기(ms)
 const STALE_AFTER = 10;    // 이 시간(초) 넘게 갱신 없으면 "정지" 표시
 
 /* ------------------------------------------------------------------ 상태 */
@@ -36,7 +35,6 @@ const state = {
   audioCtx: null,
   dbError: false,      // 초기 조회 실패 여부 (표시등이 초록으로 덮이지 않게)
   lastFrameAt: 0,      // 마지막으로 "새 프레임"을 받은 시각
-  lastFrameSig: null,  // 프레임 변경 감지용 시그니처
   liveObjectUrl: null,
   liveMode: 'fetch',   // fetch 실패가 반복되면 'img' 로 자동 전환
   liveFailCount: 0,
@@ -367,6 +365,9 @@ function openLightbox(row) {
     ? JSON.stringify(row.bbox, null, 2)
     : '바운딩 박스 데이터 없음';
 
+  // webserver 는 이미지를 한 장만 올린다(박스 그린 것). 그 경우
+  // 원본↔검출결과 전환 버튼은 같은 그림을 두 번 보여줄 뿐이라 숨긴다.
+  el.lbSwitch.hidden = !row.annotated_url || row.annotated_url === row.image_url;
   setLbSource(row.annotated_url ? 'annotated' : 'original');
   el.lightbox.hidden = false;
   document.body.style.overflow = 'hidden';
@@ -389,60 +390,128 @@ function closeLightbox() {
   lbRow = null;
 }
 
-/* ------------------------------------------------------------------ 현장 프레임 */
+/* ------------------------------------------------------------------ 현장 MJPEG 스트림
+   webserver 가 multipart/x-mixed-replace 로 JPEG 를 계속 밀어낸다.
 
-async function pollFrame() {
-  const url = CFG.LIVE_IMAGE_URL;
-  if (!url) { setPill(el.pillEdge, 'err', '엣지 URL 미설정'); return; }
+   <img src="/api/stream"> 한 줄로도 화면은 나오지만, 그 방식은
+   "프레임이 언제 마지막으로 도착했는지"를 알 수 없다. 이 시스템은
+   사람이 없으면 스트림이 정상적으로 멈추는 구조라, 멈춘 게 정상인지
+   고장인지 구분이 안 되면 관제 화면으로 쓸 수 없다.
 
-  if (state.liveMode === 'img') { pollFrameViaImg(url); return; }
+   그래서 fetch 로 직접 받아 multipart 를 파싱한다. 실패하면
+   <img> 직결 방식으로 자동 강등한다.
+   ------------------------------------------------------------------------- */
 
-  try {
-    const res = await fetch(`${url}?t=${Date.now()}`, { cache: 'no-store' });
-    if (!res.ok) throw new Error(`HTTP ${res.status}`);
+const RECONNECT_DELAY = 1500;
 
-    const blob = await res.blob();
-    if (!blob.size) throw new Error('빈 응답');
+function bytesIndexOf(buf, pat, from = 0) {
+  const last = buf.length - pat.length;
+  outer:
+  for (let i = from; i <= last; i++) {
+    for (let j = 0; j < pat.length; j++) if (buf[i + j] !== pat[j]) continue outer;
+    return i;
+  }
+  return -1;
+}
 
-    // 같은 프레임이 계속 내려올 수 있으므로 변경 여부를 판별한다.
-    const sig = res.headers.get('Last-Modified') || `${blob.size}`;
-    if (sig !== state.lastFrameSig) {
-      state.lastFrameSig = sig;
-      state.lastFrameAt  = Date.now();
-      if (state.liveObjectUrl) URL.revokeObjectURL(state.liveObjectUrl);
-      state.liveObjectUrl = URL.createObjectURL(blob);
-      el.liveImg.src = state.liveObjectUrl;
-      el.liveImg.hidden = false;
-      el.livePh.hidden  = true;
+function showFrame(bytes) {
+  state.lastFrameAt = Date.now();
+  const blob = new Blob([bytes], { type: 'image/jpeg' });
+  const url = URL.createObjectURL(blob);
+  if (state.liveObjectUrl) URL.revokeObjectURL(state.liveObjectUrl);
+  state.liveObjectUrl = url;
+  el.liveImg.src = url;
+  el.liveImg.hidden = false;
+  el.livePh.hidden  = true;
+  setPill(el.pillEdge, 'ok', '엣지 수신');
+}
+
+async function runStream() {
+  const url = CFG.STREAM_URL;
+  if (!url) { setPill(el.pillEdge, 'err', '스트림 URL 미설정'); return; }
+
+  while (state.liveMode === 'fetch') {
+    try {
+      const res = await fetch(url, { cache: 'no-store' });
+      if (!res.ok || !res.body) throw new Error(`HTTP ${res.status}`);
+
+      // Content-Type: multipart/x-mixed-replace; boundary=frame
+      const ct = res.headers.get('Content-Type') || '';
+      const m = /boundary=(?:"([^"]+)"|([^;\s]+))/i.exec(ct);
+      if (!m) throw new Error('boundary 없음: ' + ct);
+      const marker = new TextEncoder().encode('--' + (m[1] || m[2]));
+      const CRLF2  = new Uint8Array([13, 10, 13, 10]);
+
+      setPill(el.pillEdge, 'ok', '스트림 연결됨');
+      state.liveFailCount = 0;
+
+      const reader = res.body.getReader();
+      let buf = new Uint8Array(0);
+
+      while (true) {
+        const { done, value } = await reader.read();
+        if (done) break;
+
+        const next = new Uint8Array(buf.length + value.length);
+        next.set(buf); next.set(value, buf.length);
+        buf = next;
+
+        // 버퍼 안에 완결된 파트가 있는 동안 계속 뽑아낸다
+        for (;;) {
+          const start = bytesIndexOf(buf, marker);
+          if (start < 0) break;
+          const headEnd = bytesIndexOf(buf, CRLF2, start + marker.length);
+          if (headEnd < 0) break;
+          const bodyStart = headEnd + 4;
+          const nextPart  = bytesIndexOf(buf, marker, bodyStart);
+          if (nextPart < 0) break;                     // 아직 다 안 옴
+
+          let end = nextPart;
+          if (buf[end - 1] === 10 && buf[end - 2] === 13) end -= 2;   // 끝의 CRLF 제거
+          if (end > bodyStart) showFrame(buf.slice(bodyStart, end));
+          buf = buf.slice(nextPart);
+        }
+
+        // 파싱이 어긋나 버퍼가 무한히 커지는 것 방지 (프레임 몇 장 분량 상한)
+        if (buf.length > 8 * 1024 * 1024) buf = new Uint8Array(0);
+      }
+      throw new Error('스트림 종료됨');
+
+    } catch (e) {
+      state.liveFailCount++;
+      setPill(el.pillEdge, 'wait', '스트림 대기');
+      el.phDesc.textContent = '게이트웨이 응답 없음 - webserver 컨테이너 확인';
+
+      // 크로스 오리진 등으로 fetch 가 계속 막히면 <img> 직결로 강등
+      if (state.liveFailCount >= 5 && !url.startsWith('/')) {
+        state.liveMode = 'img';
+        startStreamViaImg(url);
+        return;
+      }
+      await new Promise((r) => setTimeout(r, RECONNECT_DELAY));
     }
-    state.liveFailCount = 0;
-    setPill(el.pillEdge, 'ok', '엣지 수신');
-
-  } catch (e) {
-    state.liveFailCount++;
-    // CORS 등으로 fetch 가 계속 막히면 <img> 방식으로 전환 (수신 시각 판별은 포기)
-    if (state.liveFailCount === 5 && !url.startsWith('/')) state.liveMode = 'img';
-    setPill(el.pillEdge, 'wait', '엣지 대기');
-    el.phDesc.textContent = '게이트웨이 응답 없음 - 파이 컨테이너 확인';
   }
 }
 
-function pollFrameViaImg(url) {
-  const probe = new Image();
-  probe.onload = () => {
+// 강등 모드: 브라우저가 직접 MJPEG 를 렌더링. 프레임 시각은 알 수 없다.
+function startStreamViaImg(url) {
+  el.liveImg.onload  = () => {
     state.lastFrameAt = Date.now();
-    el.liveImg.src = probe.src;
     el.liveImg.hidden = false;
     el.livePh.hidden  = true;
-    setPill(el.pillEdge, 'ok', '엣지 수신');
+    setPill(el.pillEdge, 'ok', '스트림 연결됨');
   };
-  probe.onerror = () => setPill(el.pillEdge, 'wait', '엣지 대기');
-  probe.src = `${url}?t=${Date.now()}`;
+  el.liveImg.onerror = () => {
+    setPill(el.pillEdge, 'wait', '스트림 대기');
+    setTimeout(() => { el.liveImg.src = `${url}?t=${Date.now()}`; }, RECONNECT_DELAY);
+  };
+  el.liveImg.src = url;
 }
 
 function tickAge() {
   if (!state.lastFrameAt) { el.liveAge.textContent = '대기 중'; return; }
   const s = Math.floor((Date.now() - state.lastFrameAt) / 1000);
+  if (state.liveMode === 'img') { el.liveAge.textContent = '수신 중'; return; }
   el.liveAge.textContent = s < 2 ? '수신 중' : `${s}초 전 수신`;
   el.liveAge.dataset.state = s > STALE_AFTER ? 'stale' : 'live';
 }
@@ -496,9 +565,8 @@ function wireEvents() {
 async function main() {
   wireEvents();
 
-  // 현장 프레임은 Supabase 와 무관하게 항상 돌린다.
-  pollFrame();
-  setInterval(pollFrame, LIVE_PERIOD);
+  // 현장 스트림은 Supabase 와 무관하게 항상 돌린다.
+  runStream();
   setInterval(tickAge, 500);
 
   if (new URLSearchParams(location.search).has('demo')) { startDemo(); return; }

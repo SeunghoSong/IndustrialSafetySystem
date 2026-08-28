@@ -1,7 +1,7 @@
 # 스마트 산업 안전 시스템 — 웹 파트
 
 관제 대시보드 + 웹 서버 + Supabase 스키마. **팀원1(웹) 담당 범위만** 들어 있습니다.
-다른 팀원의 컨테이너(receiver-api / inference / uploader)가 하나도 없어도
+다른 팀원의 컨테이너(redis / receiver / inference / webserver)가 하나도 없어도
 이 폴더만으로 완전히 동작합니다.
 
 ```
@@ -12,10 +12,11 @@ safety-dashboard/
 │   ├── 01_schema.sql        violations 테이블 + Storage 버킷
 │   ├── 02_rls.sql           RLS 정책 (anon = 읽기 전용)
 │   ├── 03_realtime.sql      Realtime 발행 등록
+│   ├── 04_compat.sql        webserver insert 형식 호환 트리거
 │   └── 99_seed.sql          더미 데이터 + 실시간 테스트용 insert
 └── web/
     ├── Dockerfile           nginx 기반, 빌드 단계 없음 (ARM64 그대로 동작)
-    ├── nginx.conf           정적 서빙 + /api/ → receiver-api 프록시
+    ├── nginx.conf           정적 서빙 + /api/stream → webserver MJPEG 프록시
     ├── docker-entrypoint.sh 환경변수 → config.js 자동 생성
     └── html/
         ├── index.html
@@ -36,7 +37,8 @@ safety-dashboard/
    | 1 | `supabase/01_schema.sql` | `violations` 테이블, 인덱스, `violation-images` 버킷 |
    | 2 | `supabase/02_rls.sql` | anon 읽기 정책 |
    | 3 | `supabase/03_realtime.sql` | Realtime 발행 등록 |
-   | 4 | `supabase/99_seed.sql` | 더미 데이터 5건 |
+   | 4 | `supabase/04_compat.sql` | **webserver insert 형식 호환 계층** (팀원2 연동 시 필수) |
+   | 5 | `supabase/99_seed.sql` | 더미 데이터 5건 |
 
 3. **Project Settings → API Keys** 에서 값을 복사
 
@@ -112,26 +114,44 @@ values ('no_helmet', 0.97,
 새로고침 없이 화면에 카드가 튀어나오고 주황색 플래시가 터지면 성공입니다.
 
 **현장 뷰** — 파이가 없으면 "엣지 게이트웨이 대기 중"이 정상입니다.
-`receiver-api` 가 뜨면 자동으로 프레임이 잡힙니다.
+`webserver` 가 뜨면 자동으로 스트림이 잡힙니다. 끊기면 1.5초마다 재연결을 시도하고,
+복구되면 알아서 다시 붙습니다.
 
 ---
 
-## 4. 팀원2 연동
+## 4. 팀원2 연동 (webserver)
 
 `docker-compose.yml` 의 주석 블록을 참고해 같은 `safety-net` 네트워크에 붙이면 됩니다.
 웹이 요구하는 건 **하나뿐**입니다.
 
 ```
-GET http://receiver-api:8000/latest.jpg   →  image/jpeg (가장 최근에 받은 프레임)
+GET http://webserver:3000/stream
+  → Content-Type: multipart/x-mixed-replace; boundary=frame
 ```
 
-nginx가 `/api/latest.jpg` 로 프록시하므로 **CORS 설정이 필요 없습니다.**
-컨테이너 이름이나 포트가 다르면 `.env` 의 `RECEIVER_UPSTREAM` 만 고치면 됩니다.
+nginx가 `/api/stream` 으로 프록시하므로 **CORS 설정이 필요 없습니다.**
+컨테이너 이름이나 포트가 다르면 `.env` 의 `WEBSERVER_UPSTREAM` 만 고치면 됩니다.
 
-`receiver-api` 가 없어도 웹 컨테이너는 정상 기동합니다
+`webserver` 가 없어도 웹 컨테이너는 정상 기동합니다
 (nginx가 업스트림을 요청 시점에 해석하도록 구성해 둠).
 
----
+### 이 대시보드가 webserver 의 `/gallery` 를 대체합니다
+
+역할이 이렇게 나뉩니다.
+
+| | 담당 |
+|---|---|
+| `/stream` (MJPEG), Supabase 업로드 | webserver (팀원2) |
+| 위반 갤러리, 통계, 상세보기, 실시간 알림 | **이 대시보드 (web)** |
+
+webserver 쪽 `/gallery` 라우트는 만들 필요 없습니다. 중복입니다.
+
+### nginx 설정에서 건드리면 안 되는 것
+
+`nginx.conf` 의 `/api/stream` 블록에 있는 `proxy_buffering off` 는 **필수**입니다.
+MJPEG 는 끝나지 않는 응답이라, 버퍼링을 켜두면 nginx가 응답을 모아뒀다 보내려 해서
+화면이 영원히 멈춰 있거나 뭉텅이로 튑니다. `proxy_read_timeout` 도 길게(3600s) 잡혀 있어야
+연결이 유지됩니다.
 
 ## 5. 팀원3 연동
 
@@ -157,6 +177,23 @@ supabase.table("violations").insert({
 - `detected_at` 은 보내지 마세요. DB의 `default now()` 가 넣습니다.
 - **같은 위반은 10초 쿨다운**을 걸어주세요. 안 그러면 한 사람이 30초 서 있을 때
   갤러리가 같은 사진 60장으로 도배됩니다.
+
+### webserver 가 대신 insert 하는 경우
+
+팀원2 의 `webserver` 가 Supabase 업로드를 담당한다면, 그쪽은 자기 형식
+`{file, device, ts, detections, image_url}` 그대로 insert 하면 됩니다.
+`supabase/04_compat.sql` 의 트리거가 대시보드용 컬럼으로 자동 변환합니다.
+
+| webserver 가 보내는 것 | 트리거가 채우는 것 |
+|---|---|
+| `ts` (epoch float) | `detected_at` (timestamptz) |
+| `device` | `device_id` |
+| `detections[]` 의 `violation:true` 클래스 | `violation_type` (정렬·결합, 예 `no_helmet_no_vest`) |
+| `detections[]` 의 최대 confidence | `confidence` |
+| `detections[]` 전체 | `bbox` |
+
+이미지를 한 장만 올리면 `annotated_url` 이 비고, 대시보드는 `image_url` 로 대체 표시합니다.
+그 경우 상세보기의 원본↔검출결과 전환 버튼은 자동으로 숨겨집니다.
 
 ### `violation_type` 값이 바뀌면
 

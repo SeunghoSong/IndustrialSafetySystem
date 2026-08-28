@@ -11,14 +11,14 @@ set -e
 
 : "${SUPABASE_URL:=}"
 : "${SUPABASE_ANON_KEY:=}"
-: "${LIVE_IMAGE_URL:=/api/latest.jpg}"
-: "${RECEIVER_UPSTREAM:=http://receiver-api:8000}"
+: "${STREAM_URL:=/api/stream}"
+: "${WEBSERVER_UPSTREAM:=http://webserver:3000}"
 : "${NGINX_RESOLVER:=127.0.0.11}"
 
 echo "[entrypoint] SUPABASE_URL      = ${SUPABASE_URL:-(비어있음)}"
 echo "[entrypoint] SUPABASE_ANON_KEY = $( [ -n "$SUPABASE_ANON_KEY" ] && echo '설정됨' || echo '(비어있음)' )"
-echo "[entrypoint] LIVE_IMAGE_URL    = ${LIVE_IMAGE_URL}"
-echo "[entrypoint] RECEIVER_UPSTREAM = ${RECEIVER_UPSTREAM}"
+echo "[entrypoint] STREAM_URL         = ${STREAM_URL}"
+echo "[entrypoint] WEBSERVER_UPSTREAM = ${WEBSERVER_UPSTREAM}"
 
 if [ -z "$SUPABASE_URL" ] || [ -z "$SUPABASE_ANON_KEY" ]; then
   echo "[entrypoint] 경고: Supabase 값이 비어 있습니다. .env 를 확인하세요."
@@ -31,13 +31,13 @@ cat > /usr/share/nginx/html/config.js <<EOF
 window.APP_CONFIG = {
   SUPABASE_URL:      "${SUPABASE_URL}",
   SUPABASE_ANON_KEY: "${SUPABASE_ANON_KEY}",
-  LIVE_IMAGE_URL:    "${LIVE_IMAGE_URL}"
+  STREAM_URL:        "${STREAM_URL}"
 };
 EOF
 
 # ---------------------------------------------------------------- nginx 설정
 sed -e "s|__RESOLVER__|${NGINX_RESOLVER}|g" \
-    -e "s|__UPSTREAM__|${RECEIVER_UPSTREAM}|g" \
+    -e "s|__UPSTREAM__|${WEBSERVER_UPSTREAM}|g" \
     /etc/nginx/site.conf.template > /etc/nginx/conf.d/default.conf
 
 nginx -t

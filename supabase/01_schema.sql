@@ -45,3 +45,9 @@ create index if not exists violations_type_idx
 insert into storage.buckets (id, name, public)
 values ('violation-images', 'violation-images', true)
 on conflict (id) do nothing;
+
+-- 팀원2 webserver 의 SUPABASE_BUCKET 기본값이 'violations' 라서
+-- 같은 이름의 버킷도 함께 만들어 둔다. 어느 쪽에 올려도 동작한다.
+insert into storage.buckets (id, name, public)
+values ('violations', 'violations', true)
+on conflict (id) do nothing;

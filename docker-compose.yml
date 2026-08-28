@@ -1,7 +1,7 @@
 # =====================================================================
 # 스마트 산업 안전 시스템 - 웹 파트
 #   여기에는 "웹 대시보드 컨테이너" 하나만 정의되어 있다.
-#   팀원2 가 receiver-api / inference / uploader 를 추가할 때
+#   팀원2 가 redis / receiver / inference / webserver 를 추가할 때
 #   아래 주석 블록을 참고해서 같은 network 에 붙이면 된다.
 # =====================================================================
 
@@ -22,11 +22,11 @@ services:
       SUPABASE_URL:      ${SUPABASE_URL}
       SUPABASE_ANON_KEY: ${SUPABASE_ANON_KEY}
 
-      # ---- 현장 프레임 ----
+      # ---- 현장 MJPEG 스트림 ----
       # 기본값은 nginx 프록시 경로. 같은 오리진이라 CORS 가 없다.
-      LIVE_IMAGE_URL:    ${LIVE_IMAGE_URL:-/api/latest.jpg}
-      # 프록시가 실제로 찾아갈 대상 (팀원2 의 컨테이너 이름:포트)
-      RECEIVER_UPSTREAM: ${RECEIVER_UPSTREAM:-http://receiver-api:8000}
+      STREAM_URL:         ${STREAM_URL:-/api/stream}
+      # 프록시가 실제로 찾아갈 대상 (팀원2 의 webserver 컨테이너)
+      WEBSERVER_UPSTREAM: ${WEBSERVER_UPSTREAM:-http://webserver:3000}
 
     networks:
       - safety-net
