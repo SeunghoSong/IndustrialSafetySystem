@@ -12,8 +12,7 @@ safety-dashboard/
 │   ├── 01_schema.sql        violations 테이블 + Storage 버킷 2개
 │   ├── 02_rls.sql           RLS 정책 (anon = 읽기 전용)
 │   ├── 03_realtime.sql      Realtime 발행 등록
-│   ├── 04_compat.sql        webserver insert 형식 호환 트리거
-│   └── 99_seed.sql          더미 데이터 + 실시간 테스트용 insert
+│   └── 04_compat.sql        webserver insert 형식 호환 트리거
 ├── integration/
 │   └── supabase_uploader.py 업로드+insert 모듈 (팀원2/3 이 쓸지 선택)
 └── web/
@@ -40,7 +39,6 @@ safety-dashboard/
    | 2 | `supabase/02_rls.sql` | anon 읽기 정책 |
    | 3 | `supabase/03_realtime.sql` | Realtime 발행 등록 |
    | 4 | `supabase/04_compat.sql` | **webserver insert 형식 호환 계층** (팀원2 연동 시 필수) |
-   | 5 | `supabase/99_seed.sql` | 더미 데이터 5건 |
 
    버킷을 `violation-images` 와 `violations` 두 개 만드는 이유는, 팀원2 webserver 의
    `SUPABASE_BUCKET` 기본값이 `violations` 이기 때문입니다. **어느 이름으로 올려도
@@ -141,9 +139,9 @@ http://localhost:8080/?demo=1
 
 ## 3. 동작 확인
 
-**갤러리** — 더미 데이터 5건이 카드로 보이면 DB 연결 정상.
-헤더의 `Supabase` 표시등이 초록불이면 Realtime 구독까지 성공.
+**갤러리** — 헤더의 `Supabase` 표시등이 초록불이면 DB 연결과 Realtime 구독까지 성공입니다.
 빨간불이면 SQL 실행이 빠진 것이고, 화면에 원인이 표시됩니다.
+데이터 없이 화면만 보려면 `?demo=1` 을 쓰세요.
 
 **Realtime** — 대시보드를 띄워둔 채로 SQL Editor에서 실행:
 

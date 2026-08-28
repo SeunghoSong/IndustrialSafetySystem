@@ -57,7 +57,6 @@ docker compose up -d --build
 | 2 | `supabase/02_rls.sql` | anon 읽기 정책 |
 | 3 | `supabase/03_realtime.sql` | Realtime 발행 등록 |
 | 4 | `supabase/04_compat.sql` | webserver insert 형식 → 대시보드 컬럼 변환 트리거 |
-| 5 | `supabase/99_seed.sql` | 더미 데이터 (선택) |
 
 ### 키 두 개의 역할이 다릅니다
 
@@ -149,7 +148,8 @@ python export.py      # best.pt -> models/best.onnx
 관제 대시보드. 위반 갤러리(Supabase Realtime 구독), 통계, 상세보기,
 현장 뷰(`/api/stream` → `webserver:3000/stream` 프록시).
 
-`?demo=1` 을 붙이면 Supabase 없이 샘플 데이터로 화면을 볼 수 있습니다.
+`?demo=1` 을 붙이면 DB 에 아무것도 넣지 않고 샘플 데이터로 화면을 볼 수 있습니다.
+(발표 당일 네트워크가 죽었을 때의 백업으로도 씁니다)
 자세한 내용은 `web/README.md` 를 참고하세요.
 
 ### redis (내부 전용)
