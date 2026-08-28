@@ -1,0 +1,29 @@
+# receiver만 단독으로 띄우기 위한 compose 파일.
+# inference(best.onnx 필요)/webserver(Supabase 필요) 없이
+# receiver + redis 조합만으로 업로드 -> 큐 적재를 검증할 때 사용.
+#
+# 사용법:
+#   docker compose -f docker-compose.receiver.yml up --build
+
+version: "3.8"
+
+services:
+  redis:
+    image: redis:7-alpine
+    container_name: infer-queue
+    restart: unless-stopped
+    ports:
+      - "6379:6379"
+
+  receiver:
+    build: ./receiver
+    container_name: receiver
+    restart: unless-stopped
+    ports:
+      - "8000:8000"
+    depends_on:
+      - redis
+    environment:
+      - REDIS_HOST=redis
+      - QUEUE_KEY=image_queue
+      - QUEUE_MAXLEN=100
