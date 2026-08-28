@@ -1,0 +1,68 @@
+# =====================================================================
+# 스마트 산업 안전 시스템 - 웹 파트
+#   여기에는 "웹 대시보드 컨테이너" 하나만 정의되어 있다.
+#   팀원2 가 receiver-api / inference / uploader 를 추가할 때
+#   아래 주석 블록을 참고해서 같은 network 에 붙이면 된다.
+# =====================================================================
+
+services:
+
+  web:
+    build:
+      context: ./web
+    image: safety-web:latest
+    container_name: safety-web
+    restart: unless-stopped
+
+    ports:
+      - "8080:80"          # 브라우저에서 http://<파이IP>:8080
+
+    environment:
+      # ---- Supabase (.env 에서 주입) ----
+      SUPABASE_URL:      ${SUPABASE_URL}
+      SUPABASE_ANON_KEY: ${SUPABASE_ANON_KEY}
+
+      # ---- 현장 프레임 ----
+      # 기본값은 nginx 프록시 경로. 같은 오리진이라 CORS 가 없다.
+      LIVE_IMAGE_URL:    ${LIVE_IMAGE_URL:-/api/latest.jpg}
+      # 프록시가 실제로 찾아갈 대상 (팀원2 의 컨테이너 이름:포트)
+      RECEIVER_UPSTREAM: ${RECEIVER_UPSTREAM:-http://receiver-api:8000}
+
+    networks:
+      - safety-net
+
+
+  # -------------------------------------------------------------------
+  # 팀원2 담당 - 아래는 붙일 자리만 표시해 둔 예시 (주석 유지)
+  # -------------------------------------------------------------------
+  # receiver-api:
+  #   build: ./receiver-api
+  #   container_name: safety-receiver
+  #   restart: unless-stopped
+  #   ports:
+  #     - "8000:8000"        # ESP32 가 POST 로 접근해야 하므로 호스트에 노출
+  #   networks: [safety-net]
+  #
+  # inference:
+  #   build: ./inference
+  #   container_name: safety-inference
+  #   restart: unless-stopped
+  #   environment:
+  #     SUPABASE_URL: ${SUPABASE_URL}
+  #     SUPABASE_SERVICE_ROLE_KEY: ${SUPABASE_SERVICE_ROLE_KEY}
+  #   networks: [safety-net]
+  #
+  # uploader:
+  #   build: ./uploader
+  #   container_name: safety-uploader
+  #   restart: unless-stopped
+  #   environment:
+  #     SUPABASE_URL: ${SUPABASE_URL}
+  #     SUPABASE_SERVICE_ROLE_KEY: ${SUPABASE_SERVICE_ROLE_KEY}
+  #   networks: [safety-net]
+
+
+networks:
+  safety-net:
+    name: safety-net
+    driver: bridge

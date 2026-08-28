@@ -1,0 +1,129 @@
+<!doctype html>
+<html lang="ko">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>스마트 산업 안전 관제</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=IBM+Plex+Sans+KR:wght@400;500;600;700&family=JetBrains+Mono:wght@400;600&display=swap" rel="stylesheet">
+<link rel="stylesheet" href="styles.css">
+</head>
+<body>
+
+<header class="topbar">
+  <div class="brand">
+    <div class="brand-mark">PPE</div>
+    <div>
+      <h1>스마트 산업 안전 관제</h1>
+      <p class="sub">Edge AI 보호장구 미착용 감지 &middot; 실시간 관제</p>
+    </div>
+  </div>
+
+  <div class="pills">
+    <span class="pill" id="pillDb"   data-state="wait"><i></i><span>Supabase</span></span>
+    <span class="pill" id="pillEdge" data-state="wait"><i></i><span>엣지 수신</span></span>
+    <button class="pill pill-btn" id="soundToggle" data-state="off" type="button">
+      <i></i><span>알림음 꺼짐</span>
+    </button>
+  </div>
+</header>
+
+<main class="layout">
+
+  <!-- ================= 좌측 : 현장 뷰 + 통계 ================= -->
+  <aside class="col-left">
+
+    <section class="card live">
+      <div class="card-head">
+        <h2>현장 뷰</h2>
+        <span class="badge badge-live" id="liveAge">대기 중</span>
+      </div>
+
+      <div class="live-frame">
+        <img id="liveImg" alt="현장 최근 감지 프레임" hidden>
+        <div class="live-placeholder" id="livePlaceholder">
+          <div class="scan"></div>
+          <p class="ph-title">엣지 게이트웨이 대기 중</p>
+          <p class="ph-desc" id="phDesc">사람이 감지되면 프레임이 표시됩니다</p>
+        </div>
+      </div>
+
+      <p class="live-note">
+        평소에는 대기하다가 사람이 감지될 때만 프레임이 갱신됩니다 (이벤트 기반)
+      </p>
+    </section>
+
+    <section class="card stats">
+      <div class="card-head"><h2>집계</h2></div>
+      <div class="stat-row">
+        <div class="stat">
+          <span class="stat-num" id="statToday">0</span>
+          <span class="stat-label">오늘 위반</span>
+        </div>
+        <div class="stat">
+          <span class="stat-num" id="statTotal">0</span>
+          <span class="stat-label">전체 기록</span>
+        </div>
+      </div>
+      <ul class="type-breakdown" id="typeBreakdown"></ul>
+    </section>
+
+  </aside>
+
+  <!-- ================= 우측 : 위반 갤러리 ================= -->
+  <section class="col-right card gallery-card">
+    <div class="card-head">
+      <h2>위반 갤러리</h2>
+      <span class="badge" id="galleryCount">0건</span>
+    </div>
+
+    <div class="filters">
+      <div class="chips" id="typeChips"></div>
+      <label class="today-toggle">
+        <input type="checkbox" id="todayOnly">
+        <span>오늘만</span>
+      </label>
+    </div>
+
+    <div class="grid" id="grid"></div>
+
+    <div class="empty" id="empty" hidden>
+      <p class="empty-title">표시할 위반 기록이 없습니다</p>
+      <p class="empty-desc">
+        <code>supabase/99_seed.sql</code> 을 실행하면 더미 데이터가 들어갑니다
+      </p>
+    </div>
+  </section>
+
+</main>
+
+<!-- ================= 상세 보기 ================= -->
+<div class="lightbox" id="lightbox" hidden>
+  <div class="lb-backdrop" data-close></div>
+  <div class="lb-panel" role="dialog" aria-modal="true">
+    <button class="lb-close" data-close type="button" aria-label="닫기">&times;</button>
+
+    <div class="lb-image">
+      <img id="lbImg" alt="위반 상세 이미지">
+      <div class="lb-switch" id="lbSwitch">
+        <button type="button" data-src="annotated" class="on">검출 결과</button>
+        <button type="button" data-src="original">원본</button>
+      </div>
+    </div>
+
+    <div class="lb-meta">
+      <span class="type-badge" id="lbType">-</span>
+      <dl id="lbDl"></dl>
+      <pre id="lbBbox" class="bbox"></pre>
+    </div>
+  </div>
+</div>
+
+<div class="flash" id="flash"></div>
+
+<script src="https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2"></script>
+<script src="config.js"></script>
+<script src="app.js"></script>
+</body>
+</html>

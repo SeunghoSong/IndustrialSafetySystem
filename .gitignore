@@ -1,0 +1,5 @@
+.env
+web/html/config.js
+*.log
+.DS_Store
+Thumbs.db
