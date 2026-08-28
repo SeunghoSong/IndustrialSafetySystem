@@ -84,8 +84,20 @@ const char* SERVER_URL    = "http://<파이IP>:8000/upload";
 
 파이 IP는 **고정 IP나 mDNS로 잡아두세요.** DHCP로 바뀌면 펌웨어를 다시 구워야 합니다.
 
-FOMO가 사람을 감지하면 **5초 쿨다운**을 두고 QVGA(320×240) JPEG를 전송합니다.
+FOMO가 사람을 감지하면 **5초 쿨다운**을 두고 VGA(640×480) JPEG를 전송합니다.
 쿨다운은 `SEND_COOLDOWN_MS` 로 조정합니다.
+
+해상도를 바꿀 때는 **세 곳을 함께** 고쳐야 합니다. `frame_size` 만 바꾸면
+`fmt2rgb888()` 이 버퍼를 넘어 크래시합니다.
+
+```cpp
+.frame_size = FRAMESIZE_VGA,
+#define EI_CAMERA_RAW_FRAME_BUFFER_COLS 640
+#define EI_CAMERA_RAW_FRAME_BUFFER_ROWS 480
+```
+
+VGA 기준 프레임 버퍼가 921KB라 `ps_malloc` 으로 PSRAM에서 할당합니다.
+Arduino IDE 의 **Tools → PSRAM 을 반드시 켜세요.** 꺼져 있으면 할당에 실패합니다.
 
 ## 설정
 

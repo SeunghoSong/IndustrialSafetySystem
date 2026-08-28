@@ -81,8 +81,8 @@ SET_LOOP_TASK_STACK_SIZE(32 * 1024);
 #endif
 
 /* Constant defines -------------------------------------------------------- */
-#define EI_CAMERA_RAW_FRAME_BUFFER_COLS           320
-#define EI_CAMERA_RAW_FRAME_BUFFER_ROWS           240
+#define EI_CAMERA_RAW_FRAME_BUFFER_COLS           640
+#define EI_CAMERA_RAW_FRAME_BUFFER_ROWS           480
 #define EI_CAMERA_FRAME_BYTE_SIZE                 3
 
 const char* WIFI_SSID = "YOUR_WIFI_SSID";
@@ -122,7 +122,10 @@ static camera_config_t camera_config = {
     .ledc_channel = LEDC_CHANNEL_0,
 
     .pixel_format = PIXFORMAT_JPEG, //YUV422,GRAYSCALE,RGB565,JPEG
-    .frame_size = FRAMESIZE_QVGA,    //QQVGA-UXGA Do not use sizes above QVGA when not JPEG
+    // VGA(640x480). QVGA 로는 서버측 YOLO 검출 신뢰도가 크게 떨어진다
+    // (실측: 안전모 미착용 84% -> 54%). 위의 RAW_FRAME_BUFFER 상수도
+    // 반드시 같은 값이어야 한다. 아니면 fmt2rgb888 이 버퍼를 넘어 크래시한다.
+    .frame_size = FRAMESIZE_VGA,     //QQVGA-UXGA Do not use sizes above QVGA when not JPEG
 
     .jpeg_quality = 12, //0-63 lower number means higher quality
     .fb_count = 1,       //if more than one, i2s runs in continuous mode. Use only with JPEG
@@ -175,7 +178,12 @@ void loop()
         return;
     }
 
-    snapshot_buf = (uint8_t*)malloc(EI_CLASSIFIER_INPUT_WIDTH * EI_CLASSIFIER_INPUT_HEIGHT * EI_CAMERA_FRAME_BYTE_SIZE);
+    // PSRAM 우선 할당. VGA 로 올리면 아래 raw_buf 가 640*480*3 = 921KB 라
+    // 내부 RAM(약 320KB) 으로는 할당이 실패한다.
+    snapshot_buf = (uint8_t*)ps_malloc(EI_CLASSIFIER_INPUT_WIDTH * EI_CLASSIFIER_INPUT_HEIGHT * EI_CAMERA_FRAME_BYTE_SIZE);
+    if (snapshot_buf == nullptr) {
+        snapshot_buf = (uint8_t*)malloc(EI_CLASSIFIER_INPUT_WIDTH * EI_CLASSIFIER_INPUT_HEIGHT * EI_CAMERA_FRAME_BYTE_SIZE);
+    }
 
     // check if allocation was successful
     if(snapshot_buf == nullptr) {
@@ -356,7 +364,8 @@ bool ei_camera_capture(uint32_t img_width, uint32_t img_height, uint8_t *out_buf
     }
 
     // 소스 버퍼(raw_buf)를 out_buf와 분리해서 별도로 할당
-    uint8_t *raw_buf = (uint8_t*)malloc(
+    // VGA 기준 640*480*3 = 921KB. 반드시 PSRAM 에서 잡아야 한다.
+    uint8_t *raw_buf = (uint8_t*)ps_malloc(
         EI_CAMERA_RAW_FRAME_BUFFER_COLS * EI_CAMERA_RAW_FRAME_BUFFER_ROWS * EI_CAMERA_FRAME_BYTE_SIZE);
 
     if (raw_buf == nullptr) {
