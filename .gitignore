@@ -3,8 +3,14 @@ web/html/config.js
 *.log
 .DS_Store
 Thumbs.db
-
-# 모델 파일 (용량이 커서 깃에 넣지 않음)
-*.onnx
-*.pt
 __pycache__/
+*.pyc
+venv/
+
+# 모델 파일
+#   best.onnx (12MB) 는 커밋한다. 클론 직후 바로 docker compose up 이 되도록.
+#   best.pt 는 재변환용이라 제외 — download.py + export.py 로 언제든 만들 수 있다.
+*.pt
+
+# 로컬 실행 결과물
+outputs/

@@ -1,6 +1,28 @@
-version: "3.8"
+# =====================================================================
+# 스마트 산업 안전 시스템 — 전체 스택
+#
+#   ESP32-S3 --POST /upload--> [receiver] --RPUSH--> [redis]
+#                                                       |
+#                                                  BLPOP|
+#                                                       v
+#                                                 [inference]
+#                          위반 사진 저장(공유 볼륨) + latest_frame + PUBLISH
+#                                          |                        |
+#                                SUBSCRIBE |                        | GET
+#                                          v                        v
+#                                    [webserver] --업로드--> Supabase
+#                                    /stream (MJPEG)              |
+#                                          ^                      | 읽기
+#                                          |  /api/stream          v
+#                                       [web] 관제 대시보드 (:8080)
+#
+#   실행:  cp .env.example .env  →  값 채우기  →  docker compose up -d --build
+#   접속:  http://<호스트IP>:8080
+# =====================================================================
 
 services:
+
+  # ── 추론 큐 / 최신 프레임 / 위반 알림 채널 ──────────────────────────
   redis:
     image: redis:7-alpine
     container_name: infer-queue
@@ -8,19 +30,25 @@ services:
     volumes:
       - redis_data:/data
 
+  # ── ESP32 사진 수신 → 큐 적재 ────────────────────────────────────
   receiver:
     build: ./receiver
     container_name: receiver
     restart: unless-stopped
     ports:
-      - "8000:8000"
+      - "8000:8000"          # ESP32 가 직접 POST 하므로 호스트에 노출
     depends_on:
       - redis
     environment:
       - REDIS_HOST=redis
       - QUEUE_KEY=image_queue
-      - QUEUE_MAXLEN=100
+      # 관제 화면은 "지금"이 중요하다. 밀린 과거 프레임은 가치가 없으므로
+      # 백로그를 얕게 잡아 오래된 것부터 버린다. (100 이면 최대 30초 지연)
+      - QUEUE_MAXLEN=10
 
+  # ── ONNX 추론 → 위반 판별 → 박스 그리기 ──────────────────────────
+  #   클래스 이름 / 위반 클래스는 inference/config.py 의 기본값을 쓴다.
+  #   여기서 CLASS_NAMES 를 덮어쓰면 실제 모델과 어긋나므로 지정하지 않는다.
   inference:
     build: ./inference
     container_name: inference
@@ -31,18 +59,15 @@ services:
       - REDIS_HOST=redis
       - QUEUE_KEY=image_queue
       - VIOLATION_CHANNEL=violations
-      - MODEL_PATH=/app/best.onnx
-      - CONF_THRESHOLD=0.5
-      - IOU_THRESHOLD=0.45
-      - INPUT_SIZE=640
-      # 콤마로 구분된 전체 클래스 이름 (학습 시 data.yaml의 names 순서와 동일해야 함)
-      - CLASS_NAMES=helmet,no_helmet,vest,no_vest
-      # 위 CLASS_NAMES 중 "위반"으로 취급할 이름들
-      - VIOLATION_CLASSES=no_helmet,no_vest
+      - LATEST_FRAME_KEY=latest_frame
+      - VIOLATIONS_DIR=/app/violations
+      # 0.5 면 조끼 미착용이 0.38 로 잡혀 걸러진다
+      - CONF_THRESHOLD=0.35
     volumes:
-      - ./inference/best.onnx:/app/best.onnx:ro
+      # webserver 가 여기서 사진을 읽어 Supabase 로 올린다
       - violation_images:/app/violations
 
+  # ── MJPEG 스트림 + Supabase 업로드 ──────────────────────────────
   webserver:
     build: ./webserver
     container_name: webserver
@@ -55,16 +80,19 @@ services:
     environment:
       - REDIS_HOST=redis
       - VIOLATION_CHANNEL=violations
+      - LATEST_FRAME_KEY=latest_frame
+      - VIOLATIONS_DIR=/app/violations
       - SUPABASE_URL=${SUPABASE_URL}
+      # RLS 를 우회하는 secret(service_role) 키. 절대 브라우저로 나가면 안 된다.
       - SUPABASE_KEY=${SUPABASE_KEY}
-      - SUPABASE_BUCKET=${SUPABASE_BUCKET:-violations}
+      - SUPABASE_BUCKET=${SUPABASE_BUCKET:-violation-images}
       - SUPABASE_TABLE=${SUPABASE_TABLE:-violations}
     volumes:
       - violation_images:/app/violations
 
-  # 관제 웹 대시보드 (nginx + 정적 파일, 빌드 단계 없음)
-  #   - 위반 갤러리는 Supabase Realtime 으로 직접 구독한다
-  #   - 현장 영상은 /api/stream -> webserver:3000/stream 으로 프록시한다
+  # ── 관제 웹 대시보드 (nginx + 정적 파일, 빌드 단계 없음) ──────────
+  #   위반 갤러리는 Supabase Realtime 으로 직접 구독한다.
+  #   현장 영상은 /api/stream → webserver:3000/stream 으로 프록시한다.
   web:
     build: ./web
     container_name: safety-web

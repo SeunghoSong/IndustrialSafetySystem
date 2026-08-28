@@ -1,166 +1,194 @@
-# Safety System
+# Industrial Safety System
 
-ESP32(-CAM)에서 촬영한 이미지를 수신해 YOLO(ONNX) 모델로 안전장비 미착용 등의 위반을 탐지하고,
-실시간 스트리밍 + 위반 갤러리로 보여주는 Raspberry Pi 5 기반 Docker Compose 시스템입니다.
+ESP32-S3(FOMO)로 사람을 감지해 사진을 찍고, 라즈베리파이에서 YOLOv8(ONNX)로
+보호장구 미착용을 판별한 뒤, 위반 순간만 클라우드에 기록하는 엣지 AI 관제 시스템입니다.
 
 ## 아키텍처
 
 ```
-ESP32 --POST /upload--> [receiver] --RPUSH--> [redis: image_queue]
-                                                     |
-                                                BLPOP|
-                                                     v
-                                              [inference]
-                                     (ONNX 추론 -> 위반 시 bbox 저장)
-                                          |                    |
-                                latest_frame (SET)     PUBLISH violations
-                                          |                    |
-                                          v                    v
-                                     [webserver] <---- SUBSCRIBE violations
-                                     /stream(MJPEG)      -> Supabase Storage/Table 업로드
-                                     /gallery
+ESP32-S3 --POST /upload--> [receiver] --RPUSH--> [redis: image_queue]
+ FOMO 사람감지                                          |
+ 5초 쿨다운                                        BLPOP|
+                                                        v
+                                                  [inference]
+                                    ONNX 추론 → 위반 판별 → 박스 그리기
+                                          |                        |
+                              위반 사진 저장 + PUBLISH      latest_frame (TTL 10s)
+                                          |                        |
+                                SUBSCRIBE v                        v
+                                    [webserver] --업로드--> Supabase (Storage + DB)
+                                    /stream (MJPEG)                    |
+                                          ^                            | Realtime 구독
+                                          |  /api/stream               v
+                                       [web] 관제 대시보드  http://<host>:8080
 ```
+
+핵심은 **클라우드로 나가는 트래픽이 위반 순간의 사진 한 장뿐**이라는 점입니다.
+상시 영상 전송이 없어 서버/통신 비용이 들지 않습니다.
 
 ## 컨테이너 구성
 
-| 컨테이너 | 이미지/베이스 | 역할 |
+| 컨테이너 | 베이스 | 역할 |
 |---|---|---|
-| `redis` | `redis:7-alpine` | 추론 큐(`image_queue`), 최신 프레임(`latest_frame`), 위반 알림(pub/sub `violations` 채널) 저장소 |
-| `receiver` | `python:3.11-slim` + Flask | ESP32 이미지 수신, redis 큐에 push |
-| `inference` | `python:3.11-slim` + onnxruntime/opencv | 큐에서 이미지 꺼내 ONNX 추론, 위반 시 bbox 그려 저장 + 알림 발행 |
-| `webserver` | `python:3.11-slim` + Flask | 실시간 스트리밍, 위반 갤러리, Supabase 업로드 |
+| `redis` | `redis:7-alpine` | 추론 큐, 최신 프레임, 위반 pub/sub |
+| `receiver` | python + Flask | ESP32 사진 수신 → 큐 적재 |
+| `inference` | python + onnxruntime | ONNX 추론, 위반 판별, 박스 그리기 |
+| `webserver` | python + Flask | MJPEG 스트림, Supabase 업로드 |
+| `web` | nginx | 관제 대시보드 (갤러리 · 통계 · 실시간 알림) |
 
-각 컨테이너의 소스는 `receiver/`, `inference/`, `webserver/` 폴더에 있으며 `docker-compose.yml`이 전체를 오케스트레이션합니다.
+## 빠른 시작
 
-## 사전 준비
-
-1. `.env.example`을 `.env`로 복사하고 Supabase 정보 채우기
-
-   ```
-   cp .env.example .env
-   ```
-
-   | 변수 | 설명 |
-   |---|---|
-   | `SUPABASE_URL` | Supabase 프로젝트 URL |
-   | `SUPABASE_KEY` | Storage 업로드 + 테이블 insert 권한이 있는 키 (service role 권장) |
-   | `SUPABASE_BUCKET` | 위반 이미지를 저장할 public 버킷 이름 (기본 `violations`) |
-   | `SUPABASE_TABLE` | 위반 기록 테이블 이름 (기본 `violations`) |
-
-   Supabase 테이블은 최소 다음 컬럼이 필요합니다: `file`, `image_url`, `device`, `ts`, `detections`.
-
-2. 학습된 모델 파일을 `inference/best.onnx` 경로에 배치 (Ultralytics YOLO `format=onnx` export 기준)
-
-3. `docker-compose.yml`의 `inference` 서비스 환경변수를 실제 모델에 맞게 수정
-
-   | 변수 | 설명 |
-   |---|---|
-   | `CLASS_NAMES` | 콤마 구분 전체 클래스 이름, 학습 시 `data.yaml`의 `names` 순서와 반드시 동일 |
-   | `VIOLATION_CLASSES` | `CLASS_NAMES` 중 "위반"으로 판정할 이름들 (콤마 구분) |
-   | `CONF_THRESHOLD` | confidence 임계값 (기본 0.5) |
-   | `IOU_THRESHOLD` | NMS IOU 임계값 (기본 0.45) |
-   | `INPUT_SIZE` | 모델 입력 해상도 (기본 640) |
-
-## 실행
-
-```
-docker compose up --build
+```bash
+cp .env.example .env      # 값을 채운다 (아래 참고)
+docker compose up -d --build
 ```
 
-- receiver: `http://<pi-ip>:8000`
-- webserver: `http://<pi-ip>:3000`
+브라우저에서 **http://localhost:8080** (파이에서 띄웠으면 `http://<파이IP>:8080`)
 
-## 설정 (환경변수) 전체 목록
+`best.onnx` 는 저장소에 포함돼 있어 **클론 직후 바로 빌드됩니다.** 별도 준비가 필요 없습니다.
 
-### receiver
+### Supabase 준비 (최초 1회)
+
+프로젝트를 새로 만들었다면 SQL Editor에서 순서대로 실행합니다.
+
+| 순서 | 파일 | 하는 일 |
+|---|---|---|
+| 1 | `supabase/01_schema.sql` | `violations` 테이블, 인덱스, Storage 버킷 |
+| 2 | `supabase/02_rls.sql` | anon 읽기 정책 |
+| 3 | `supabase/03_realtime.sql` | Realtime 발행 등록 |
+| 4 | `supabase/04_compat.sql` | webserver insert 형식 → 대시보드 컬럼 변환 트리거 |
+| 5 | `supabase/99_seed.sql` | 더미 데이터 (선택) |
+
+### 키 두 개의 역할이 다릅니다
+
+| 변수 | 키 | 쓰는 곳 | 성격 |
+|---|---|---|---|
+| `SUPABASE_KEY` | secret / service_role | `webserver` | **RLS 우회.** 깃·채팅·브라우저 금지 |
+| `SUPABASE_ANON_KEY` | publishable / anon | `web` | 브라우저 노출이 정상. RLS 적용 |
+
+신형(`sb_secret_...`)과 구형 JWT 둘 다 동작합니다.
+신형 키에는 `supabase-py 2.18` 이상이 필요하며 이미 반영돼 있습니다.
+
+## ESP32 펌웨어
+
+`camera/esp32_camera/esp32_camera.ino` — Arduino IDE로 XIAO ESP32-S3 Sense에 업로드합니다.
+`camera/FOMO_lib.zip` 이 Edge Impulse 라이브러리입니다.
+
+업로드 전에 세 줄을 채워야 합니다.
+
+```cpp
+const char* WIFI_SSID     = "...";
+const char* WIFI_PASSWORD = "...";
+const char* SERVER_URL    = "http://<파이IP>:8000/upload";
+```
+
+파이 IP는 **고정 IP나 mDNS로 잡아두세요.** DHCP로 바뀌면 펌웨어를 다시 구워야 합니다.
+
+FOMO가 사람을 감지하면 **5초 쿨다운**을 두고 QVGA(320×240) JPEG를 전송합니다.
+쿨다운은 `SEND_COOLDOWN_MS` 로 조정합니다.
+
+## 설정
+
+대부분 기본값으로 동작합니다. 바꿀 만한 것만 적습니다.
+
 | 변수 | 기본값 | 설명 |
 |---|---|---|
-| `REDIS_HOST` | `redis` | redis 컨테이너 호스트명 |
-| `QUEUE_KEY` | `image_queue` | 이미지 큐 redis 리스트 키 |
-| `QUEUE_MAXLEN` | `100` | 큐 최대 길이 (초과 시 오래된 프레임부터 삭제) |
+| `CONF_THRESHOLD` | `0.35` | 낮출수록 민감. 0.5는 조끼 미착용(0.38)을 놓칩니다 |
+| `QUEUE_MAXLEN` | `10` | 추론이 밀렸을 때 버릴 백로그 상한 |
+| `CLASS_NAMES` | (config.py) | **compose에서 덮어쓰지 마세요.** 모델과 어긋납니다 |
+| `VIOLATION_CLASSES` | `NO-Hardhat,NO-Mask,NO-Safety Vest` | 위반으로 볼 클래스 |
 
-### inference
-| 변수 | 기본값 | 설명 |
-|---|---|---|
-| `REDIS_HOST` | `redis` | redis 컨테이너 호스트명 |
-| `QUEUE_KEY` | `image_queue` | 소비할 이미지 큐 키 |
-| `VIOLATION_CHANNEL` | `violations` | 위반 발생 시 발행할 pub/sub 채널 |
-| `LATEST_FRAME_KEY` | `latest_frame` | 최신 프레임(JPEG) 저장 키, TTL 10초 |
-| `MODEL_PATH` | `/app/best.onnx` | ONNX 모델 경로 |
-| `CONF_THRESHOLD` | `0.5` | confidence 임계값 |
-| `IOU_THRESHOLD` | `0.45` | NMS IOU 임계값 |
-| `INPUT_SIZE` | `640` | 모델 입력 정사각형 크기 |
-| `CLASS_NAMES` | (없음) | 전체 클래스 이름 목록 |
-| `VIOLATION_CLASSES` | (없음) | 위반으로 취급할 클래스 이름 목록 |
+모델 클래스는 10종입니다.
 
-### webserver
-| 변수 | 기본값 | 설명 |
-|---|---|---|
-| `REDIS_HOST` | `redis` | redis 컨테이너 호스트명 |
-| `VIOLATION_CHANNEL` | `violations` | 구독할 pub/sub 채널 |
-| `LATEST_FRAME_KEY` | `latest_frame` | 스트리밍에 사용할 최신 프레임 키 |
-| `SUPABASE_URL` / `SUPABASE_KEY` | (없음) | 미설정 시 업로드 없이 스트리밍/서버만 동작 |
-| `SUPABASE_BUCKET` | `violations` | Storage 버킷 이름 |
-| `SUPABASE_TABLE` | `violations` | 위반 기록 테이블 이름 |
+```
+Hardhat, Mask, NO-Hardhat, NO-Mask, NO-Safety Vest,
+Person, Safety Cone, Safety Vest, machinery, vehicle
+```
+
+### 모델 교체
+
+```bash
+cd inference
+python download.py    # Hugging Face 에서 best.pt 내려받기
+python export.py      # best.pt -> models/best.onnx
+```
+
+클래스가 달라지면 `inference/config.py` 의 `CLASS_NAMES` 와
+`web/html/app.js` 의 `TYPE_META`(한글 라벨) 를 함께 고칩니다.
 
 ## 인터페이스
 
 ### receiver (`:8000`)
 
-| Method | Path | 설명 | 요청 | 응답 |
-|---|---|---|---|---|
-| POST | `/upload` | ESP32가 촬영 이미지 업로드 | body: raw JPEG bytes (`Content-Type: image/jpeg`) 또는 `multipart/form-data` 파일 하나. 선택 헤더 `X-Device-Id`로 장치 식별 | `200 {"status":"queued"}` / `400 {"error":"empty body"}` |
-| GET | `/health` | redis 연결 상태 확인 | - | `200 {"status":"ok"}` / `503 {"status":"redis unavailable"}` |
+| Method | Path | 요청 | 응답 |
+|---|---|---|---|
+| POST | `/upload` | raw JPEG(`image/jpeg`) 또는 multipart. 선택 헤더 `X-Device-Id` | `200 {"status":"queued","id":"..."}` |
+| GET | `/health` | - | `200 {"status":"ok"}` / `503` |
 
 ### webserver (`:3000`)
 
 | Method | Path | 설명 |
 |---|---|---|
-| GET | `/` | 스트리밍 페이지 (HTML) |
-| GET | `/stream` | 최신 프레임 MJPEG 스트림 (`multipart/x-mixed-replace`), 약 10fps로 `latest_frame` 폴링 |
-| GET | `/gallery` | Supabase 테이블에서 최근 위반 50건을 조회해 이미지 갤러리로 렌더링 |
+| GET | `/stream` | 최신 프레임 MJPEG (`multipart/x-mixed-replace`) |
+| GET | `/`, `/gallery` | 초기 확인용 페이지. 실제 관제는 `web` 대시보드를 씁니다 |
 
-### redis (내부 전용, 외부 미노출)
+### web (`:8080`)
+
+관제 대시보드. 위반 갤러리(Supabase Realtime 구독), 통계, 상세보기,
+현장 뷰(`/api/stream` → `webserver:3000/stream` 프록시).
+
+`?demo=1` 을 붙이면 Supabase 없이 샘플 데이터로 화면을 볼 수 있습니다.
+자세한 내용은 `web/README.md` 를 참고하세요.
+
+### redis (내부 전용)
 
 | 키/채널 | 타입 | 용도 |
 |---|---|---|
-| `image_queue` | List | receiver → inference 이미지 큐 (`RPUSH` / `BLPOP`) |
-| `latest_frame` | String (TTL 10s) | inference → webserver 최신 프레임 JPEG |
-| `violations` | Pub/Sub 채널 | inference → webserver 위반 발생 알림 |
+| `image_queue` | List | receiver → inference (`RPUSH` / `BLPOP`) |
+| `latest_frame` | String (TTL 10s) | inference → webserver 최신 프레임 |
+| `violations` | Pub/Sub | inference → webserver 위반 알림 |
 
-`violations` 채널 메시지 포맷:
+`violations` 채널 메시지:
 
 ```json
 {
-  "file": "1735300000_ab12cd34.jpg",
-  "device": "192.168.0.10",
-  "ts": 1735300000.123,
+  "file": "1787896583_77997e7f.jpg",
+  "device": "xiao-esp32s3-01",
+  "ts": 1787896583.12,
   "detections": [
-    {"class": "no_helmet", "confidence": 0.87, "box": [x1, y1, x2, y2], "violation": true}
+    {"class": "NO-Hardhat", "confidence": 0.87, "box": [x1,y1,x2,y2], "violation": true}
   ]
 }
 ```
 
+`inference` 는 이 파일을 공유 볼륨 `violation_images` 에 **먼저 저장한 뒤** 발행합니다.
+순서가 바뀌면 `webserver` 가 파일을 못 찾아 업로드가 전부 실패합니다.
+
 ## 폴더 구조
 
 ```
-safety_system/
+IndustrialSafetySystem/
 ├── docker-compose.yml
 ├── .env.example
-├── receiver/
-│   ├── Dockerfile
-│   ├── requirements.txt
-│   └── app.py
-├── inference/
-│   ├── Dockerfile
-│   ├── requirements.txt
-│   ├── best.onnx        # 직접 배치 필요 (git에 포함 안 함)
-│   └── worker.py
-└── webserver/
-    ├── Dockerfile
-    ├── requirements.txt
-    ├── app.py
-    └── templates/
-        ├── index.html
-        └── gallery.html
+├── camera/
+│   ├── esp32_camera/esp32_camera.ino   # ESP32-S3 펌웨어 (FOMO + HTTP POST)
+│   └── FOMO_lib.zip
+├── receiver/       app.py
+├── inference/      config.py, inference.py, worker.py, download.py, export.py
+│                   models/best.onnx
+├── webserver/      app.py, templates/
+├── web/            Dockerfile, nginx.conf, html/   (관제 대시보드)
+└── supabase/       01~04, 99.sql
+```
+
+## 문제 해결
+
+| 증상 | 원인 |
+|---|---|
+| `inference` 재시작 반복 | `models/best.onnx` 손상. `export.py` 로 다시 생성 |
+| `webserver` 재시작 반복 | `SUPABASE_KEY` 형식. 신형 키는 supabase-py 2.18+ 필요 |
+| 갤러리가 계속 빈 화면 | `02_rls.sql` / `03_realtime.sql` 실행 누락 |
+| 현장 뷰가 "대기 중" | 사람이 감지되지 않으면 정상. `latest_frame` TTL 10초 |
+| 감지가 이상함 | compose에서 `CLASS_NAMES` 를 덮어쓰고 있지 않은지 확인 |
+| ESP32가 전송 실패 | 게스트 WiFi의 AP 격리. 폰 핫스팟 권장 |
 ```

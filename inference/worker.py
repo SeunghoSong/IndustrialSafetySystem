@@ -1,158 +1,139 @@
-import base64
+"""
+worker.py
+redis의 image_queue를 계속 감시(BLPOP)하다가 이미지가 들어오면
+YOLO 추론 -> 위반 판별 -> 결과를 redis에 다시 기록하는 무한 루프 워커.
+
+가정한 image_queue 데이터 형식 :
+{
+    "file": "1735300000_ab12cd34.jpg",
+    "device": "xiao-esp32s3-01",
+    "ts": 1735300000.123,
+    "image": "<base64 인코딩된 JPEG bytes>"
+}
+
+"""
+
 import json
+import base64
 import os
 import time
+import traceback
 import uuid
 
 import cv2
 import numpy as np
-import onnxruntime as ort
 import redis
 
-REDIS_HOST = os.environ.get("REDIS_HOST", "redis")
-REDIS_PORT = int(os.environ.get("REDIS_PORT", "6379"))
-QUEUE_KEY = os.environ.get("QUEUE_KEY", "image_queue")
-VIOLATION_CHANNEL = os.environ.get("VIOLATION_CHANNEL", "violations")
-LATEST_FRAME_KEY = os.environ.get("LATEST_FRAME_KEY", "latest_frame")
-MODEL_PATH = os.environ.get("MODEL_PATH", "/app/best.onnx")
-CONF_THRESHOLD = float(os.environ.get("CONF_THRESHOLD", "0.5"))
-IOU_THRESHOLD = float(os.environ.get("IOU_THRESHOLD", "0.45"))
-INPUT_SIZE = int(os.environ.get("INPUT_SIZE", "640"))
+import config
+from inference import PPEDetector
+
+# webserver 가 이 폴더에서 파일을 읽어 Supabase 로 업로드한다.
+# (docker-compose 의 violation_images 볼륨이 두 컨테이너에 함께 마운트됨)
 VIOLATIONS_DIR = os.environ.get("VIOLATIONS_DIR", "/app/violations")
-
-CLASS_NAMES = [c.strip() for c in os.environ.get("CLASS_NAMES", "").split(",") if c.strip()]
-VIOLATION_CLASSES = {c.strip() for c in os.environ.get("VIOLATION_CLASSES", "").split(",") if c.strip()}
-
 os.makedirs(VIOLATIONS_DIR, exist_ok=True)
 
-r = redis.Redis(host=REDIS_HOST, port=REDIS_PORT, db=0)
-session = ort.InferenceSession(MODEL_PATH, providers=["CPUExecutionProvider"])
-input_name = session.get_inputs()[0].name
+
+def connect_redis():
+    """redis 연결. 연결될 때까지 재시도 (컨테이너 시작 순서 이슈 대응)."""
+    while True:
+        try:
+            r = redis.Redis(host=config.REDIS_HOST, port=6379, decode_responses=False)
+            r.ping()
+            print(f"[진행] redis 연결 성공: {config.REDIS_HOST}")
+            return r
+        except redis.exceptions.ConnectionError:
+            print(f"[대기] redis 연결 실패, 3초 후 재시도... ({config.REDIS_HOST})")
+            time.sleep(3)
 
 
-def letterbox(image, size):
-    h, w = image.shape[:2]
-    scale = min(size / h, size / w)
-    nh, nw = int(round(h * scale)), int(round(w * scale))
-    resized = cv2.resize(image, (nw, nh), interpolation=cv2.INTER_LINEAR)
-    pad_top = (size - nh) // 2
-    pad_bottom = size - nh - pad_top
-    pad_left = (size - nw) // 2
-    pad_right = size - nw - pad_left
-    padded = cv2.copyMakeBorder(
-        resized, pad_top, pad_bottom, pad_left, pad_right,
-        cv2.BORDER_CONSTANT, value=(114, 114, 114),
-    )
-    return padded, scale, pad_left, pad_top
+def parse_queue_item(raw_item):
+    """
+    큐에서 꺼낸 원본 데이터를 (image_bgr, device, ts, filename)으로 변환.
 
+    """
+    device = "unknown"
+    ts = time.time()
+    filename = f"{int(ts)}.jpg"
 
-def preprocess(image):
-    padded, scale, pad_left, pad_top = letterbox(image, INPUT_SIZE)
-    blob = cv2.cvtColor(padded, cv2.COLOR_BGR2RGB).astype(np.float32) / 255.0
-    blob = np.transpose(blob, (2, 0, 1))[None, ...]
-    return blob, scale, pad_left, pad_top
+    try:
+        # 1순위: JSON 형식 시도
+        data = json.loads(raw_item.decode("utf-8"))
+        image_bytes = base64.b64decode(data["image"])
+        device = data.get("device", device)
+        ts = data.get("ts", ts)
+        filename = data.get("file", filename)
+    except (json.JSONDecodeError, UnicodeDecodeError, KeyError):
+        # 2순위: JSON이 아니면 raw bytes 그대로 이미지로 간주
+        image_bytes = raw_item
 
+    nparr = np.frombuffer(image_bytes, np.uint8)
+    image_bgr = cv2.imdecode(nparr, cv2.IMREAD_COLOR)
 
-def postprocess(output, scale, pad_left, pad_top, orig_w, orig_h):
-    # Ultralytics ONNX export shape: (1, 4 + num_classes, num_boxes) -> transpose to (num_boxes, 4 + num_classes)
-    preds = np.squeeze(output[0], axis=0).T
-    boxes_xywh = preds[:, :4]
-    class_scores = preds[:, 4:]
-    class_ids = np.argmax(class_scores, axis=1)
-    confs = class_scores[np.arange(len(class_ids)), class_ids]
-
-    keep = confs >= CONF_THRESHOLD
-    boxes_xywh, class_ids, confs = boxes_xywh[keep], class_ids[keep], confs[keep]
-    if len(boxes_xywh) == 0:
-        return []
-
-    cx, cy, w, h = boxes_xywh[:, 0], boxes_xywh[:, 1], boxes_xywh[:, 2], boxes_xywh[:, 3]
-    x1 = cx - w / 2
-    y1 = cy - h / 2
-    boxes_xyxy = np.stack([x1, y1, w, h], axis=1)  # x, y, w, h for NMSBoxes
-
-    indices = cv2.dnn.NMSBoxes(
-        boxes_xyxy.tolist(), confs.tolist(), CONF_THRESHOLD, IOU_THRESHOLD
-    )
-    if len(indices) == 0:
-        return []
-    indices = np.array(indices).flatten()
-
-    detections = []
-    for i in indices:
-        bx, by, bw, bh = boxes_xyxy[i]
-        # undo letterbox padding/scale to map back to original image coordinates
-        ox1 = (bx - pad_left) / scale
-        oy1 = (by - pad_top) / scale
-        ox2 = (bx + bw - pad_left) / scale
-        oy2 = (by + bh - pad_top) / scale
-        ox1, oy1 = max(0, ox1), max(0, oy1)
-        ox2, oy2 = min(orig_w, ox2), min(orig_h, oy2)
-
-        cls_id = int(class_ids[i])
-        name = CLASS_NAMES[cls_id] if cls_id < len(CLASS_NAMES) else str(cls_id)
-        detections.append({
-            "class": name,
-            "confidence": float(confs[i]),
-            "box": [float(ox1), float(oy1), float(ox2), float(oy2)],
-            "violation": name in VIOLATION_CLASSES,
-        })
-    return detections
-
-
-def draw_detections(image, detections):
-    for det in detections:
-        x1, y1, x2, y2 = [int(v) for v in det["box"]]
-        color = (0, 0, 255) if det["violation"] else (0, 200, 0)
-        cv2.rectangle(image, (x1, y1), (x2, y2), color, 2)
-        label = f'{det["class"]} {det["confidence"]:.2f}'
-        cv2.putText(image, label, (x1, max(0, y1 - 6)),
-                    cv2.FONT_HERSHEY_SIMPLEX, 0.5, color, 1, cv2.LINE_AA)
-    return image
-
-
-def process_envelope(raw):
-    envelope = json.loads(raw)
-    image_bytes = base64.b64decode(envelope["image"])
-    arr = np.frombuffer(image_bytes, dtype=np.uint8)
-    image = cv2.imdecode(arr, cv2.IMREAD_COLOR)
-    if image is None:
-        return
-
-    orig_h, orig_w = image.shape[:2]
-    blob, scale, pad_left, pad_top = preprocess(image)
-    output = session.run(None, {input_name: blob})
-    detections = postprocess(output, scale, pad_left, pad_top, orig_w, orig_h)
-
-    annotated = draw_detections(image.copy(), detections) if detections else image
-    ok, buf = cv2.imencode(".jpg", annotated)
-    if ok:
-        r.set(LATEST_FRAME_KEY, buf.tobytes(), ex=10)
-
-    violations = [d for d in detections if d["violation"]]
-    if violations:
-        filename = f'{int(envelope["ts"])}_{uuid.uuid4().hex[:8]}.jpg'
-        cv2.imwrite(os.path.join(VIOLATIONS_DIR, filename), annotated)
-        message = {
-            "file": filename,
-            "device": envelope.get("device"),
-            "ts": envelope["ts"],
-            "detections": violations,
-        }
-        r.publish(VIOLATION_CHANNEL, json.dumps(message))
+    return image_bgr, device, ts, filename
 
 
 def main():
-    print(f"[inference] model={MODEL_PATH} classes={CLASS_NAMES} violation_classes={VIOLATION_CLASSES}", flush=True)
+    print("[시작] inference worker 실행")
+    r = connect_redis()
+
+    print("[진행] 모델 로드 중...")
+    detector = PPEDetector()
+    print("[완료] 모델 로드 완료, 큐 감시 시작")
+
     while True:
-        item = r.blpop(QUEUE_KEY, timeout=5)
-        if item is None:
-            continue
-        _, raw = item
         try:
-            process_envelope(raw)
-        except Exception as exc:  # keep the worker alive across bad frames
-            print(f"[inference] error processing frame: {exc}", flush=True)
+            # BLPOP: 큐가 비어있으면 최대 5초 대기, 들어오면 즉시 반환
+            item = r.blpop(config.QUEUE_KEY, timeout=5)
+            if item is None:
+                continue  # 5초 동안 아무것도 안 들어옴 -> 다시 대기
+
+            _, raw_item = item
+            image_bgr, device, ts, filename = parse_queue_item(raw_item)
+
+            if image_bgr is None:
+                print(f"[경고] 이미지 디코딩 실패, 건너뜀 (device={device})")
+                continue
+
+            # ── 추론 ──────────────────────────────────────
+            result = detector.detect(image_bgr)
+
+            # ── 최신 프레임 저장 (웹 실시간 스트리밍용) ──────────
+            success, encoded = cv2.imencode(".jpg", result["annotated_image"])
+            if success:
+                r.set(config.LATEST_FRAME_KEY, encoded.tobytes(), ex=10)  # TTL 10초
+
+            # ── 위반이면 파일 저장 후 violations 채널에 발행 ──────
+            if result["violation"]:
+                # 같은 초에 두 건이 들어와도 덮어쓰지 않도록 uuid 를 붙인다
+                filename = f"{int(ts)}_{uuid.uuid4().hex[:8]}.jpg"
+                out_path = os.path.join(VIOLATIONS_DIR, filename)
+
+                # ★ 반드시 publish 보다 먼저.
+                #   webserver 가 메시지를 받는 즉시 이 파일을 열기 때문에,
+                #   순서가 바뀌면 FileNotFoundError 로 업로드가 통째로 실패한다.
+                ok, encoded_jpg = cv2.imencode(".jpg", result["annotated_image"])
+                if not ok:
+                    print(f"[경고] 위반 이미지 인코딩 실패, 발행 건너뜀 (device={device})")
+                    continue
+                with open(out_path, "wb") as f:
+                    f.write(encoded_jpg.tobytes())
+
+                message = {
+                    "file": filename,
+                    "device": device,
+                    "ts": ts,
+                    "detections": result["detections"],  # class/confidence/box/violation
+                }
+                r.publish(config.VIOLATION_CHANNEL, json.dumps(message))
+                print(f"[위반 발생] device={device} file={filename} "
+                      f"detections={[d['class'] for d in result['detections'] if d['violation']]}")
+            else:
+                print(f"[정상] device={device} file={filename}")
+
+        except Exception as e:
+            print(f"[에러] 처리 중 예외 발생: {e}")
+            traceback.print_exc()
+            time.sleep(1)  # 에러 나도 루프 자체는 멈추지 않음
 
 
 if __name__ == "__main__":

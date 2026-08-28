@@ -2,6 +2,7 @@ import base64
 import json
 import os
 import time
+import uuid
 
 import redis
 from flask import Flask, request, jsonify
@@ -27,12 +28,16 @@ def _extract_image_bytes(req):
 
 @app.route("/upload", methods=["POST"])
 def upload():
+    device = request.headers.get("X-Device-Id", request.remote_addr)
     image_bytes = _extract_image_bytes(request)
     if not image_bytes:
+        print(f"[receiver] 수신 실패: device={device} empty body", flush=True)
         return jsonify({"error": "empty body"}), 400
 
+    image_id = uuid.uuid4().hex[:8]
     envelope = {
-        "device": request.headers.get("X-Device-Id", request.remote_addr),
+        "id": image_id,
+        "device": device,
         "ts": time.time(),
         "image": base64.b64encode(image_bytes).decode("ascii"),
     }
@@ -43,8 +48,12 @@ def upload():
     # queue without bound; drop oldest frames first if it overflows.
     pipe.ltrim(QUEUE_KEY, -QUEUE_MAXLEN, -1)
     pipe.execute()
+    queue_len = r.llen(QUEUE_KEY)
 
-    return jsonify({"status": "queued"}), 200
+    print(f"[receiver] 이미지 수신: id={image_id}, device={device}, "
+          f"크기={len(image_bytes)} bytes, 큐 길이={queue_len}", flush=True)
+
+    return jsonify({"status": "queued", "id": image_id}), 200
 
 
 @app.route("/health", methods=["GET"])

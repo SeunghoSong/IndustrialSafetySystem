@@ -1,3 +1,6 @@
 flask==3.0.3
 redis==5.0.8
-supabase==2.7.4
+# 2.18.0 미만은 sb_secret_/sb_publishable_ (2025년 신형 키)를
+# "Invalid API key" 로 거부한다. 구형 JWT 키만 쓸 거라면 낮춰도 되지만
+# 두 형식 모두 지원하려면 이 버전 이상이어야 한다.
+supabase==2.18.1
